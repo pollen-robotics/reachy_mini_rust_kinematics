@@ -243,8 +243,11 @@ impl Kinematics {
             // it should stays within +/- max_relative_yaw
             if let Some(max_rel_yaw) = max_relative_yaw {
                 let current_yaw = t_world_platform[(0, 1)].atan2(t_world_platform[(0, 0)]);
-                let relative_yaw = body_yaw_target - current_yaw;
-                body_yaw_target = current_yaw + relative_yaw.clamp(-max_rel_yaw, max_rel_yaw);
+                // `current_yaw` comes from `atan2`, so it lies in (-pi, pi] while the body target does not:
+                // wrap the difference, or a platform yaw just past +/-pi sends the body the long way round.
+                // Only the excess beyond the limit is removed, which keeps the target continuous.
+                let relative_yaw = Self::wrap_angle(body_yaw_target - current_yaw);
+                body_yaw_target -= relative_yaw - relative_yaw.clamp(-max_rel_yaw, max_rel_yaw);
             }
             // then clamp the body yaw within +/- max_body_yaw
             // this is physically limited by the mechanical design
@@ -621,6 +624,43 @@ mod tests {
                 .iter()
                 .zip(expected_res.iter())
                 .all(|(a, b)| (a - b).abs() < 1e-4)
+        );
+    }
+
+    // a platform yaw crossing +/-180 degrees must not move the body target by a full turn
+    #[test]
+    fn test_ik_safe_body_yaw_continuous_across_pi() {
+        let mut kinematics = initialize_kinematics();
+        let max_rel = 65.0_f64.to_radians();
+        let max_body = 160.0_f64.to_radians();
+        let body = 134.0_f64.to_radians();
+        let mut body_joint = |head_deg: f64, body: f64| {
+            let mut t = nalgebra::Matrix4::new_translation(&nalgebra::Vector3::new(
+                0.0,
+                0.0,
+                HEAD_Z_OFFSET,
+            ));
+            let rot = nalgebra::Rotation3::from_axis_angle(
+                &nalgebra::Vector3::z_axis(),
+                head_deg.to_radians(),
+            );
+            t.fixed_view_mut::<3, 3>(0, 0).copy_from(rot.matrix());
+            kinematics.inverse_kinematics_safe(t, Some(body), Some(max_rel), Some(max_body))[0]
+        };
+        let before = body_joint(179.9, body);
+        let after = body_joint(180.1, body);
+        let far = body_joint(190.0, body);
+        assert!((before - body).abs() < 1e-6, "before = {before}");
+        assert!((after - body).abs() < 1e-6, "after = {after}");
+        assert!((far - body).abs() < 1e-6, "far = {far}");
+        // mirror image
+        let mirror = body_joint(-180.1, -body);
+        assert!((mirror + body).abs() < 1e-6, "mirror = {mirror}");
+        // the relative limit still applies away from the wrap
+        let limited = body_joint(0.0, body);
+        assert!(
+            (limited.abs() - max_rel).abs() < 1e-6,
+            "limited = {limited}"
         );
     }
 }
